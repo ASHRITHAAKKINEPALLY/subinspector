@@ -196,16 +196,17 @@ SCOPE VERDICT: FULLY COVERED / PARTIALLY COVERED / GAPS FOUND
 RESPONSE FORMAT (strict):
 TIER: [T1/T2/T3] — [reason]
 RESULT: PASS or FAIL
-SCORE: X/6
+SCORE: X/N
 CHECKS:
 | # | Check | Result | Detail |
 |---|-------|--------|--------|
 | 1 | [name] | ✅ PASS or ❌ FAIL | [one-line — for FAIL: what is missing and what to add] |
 | 2 | [name] | ✅ PASS or ❌ FAIL | [detail] |
-| 3 | [name] | ✅ PASS or ❌ FAIL | [detail] |
-| 4 | [name] | ✅ PASS or ❌ FAIL | [detail] |
-| 5 | [name] | ✅ PASS or ❌ FAIL | [detail] |
-| 6 | [name] | ✅ PASS or ❌ FAIL | [detail] |
+| ... one row per numbered check in the gate checklist below ... |
+
+N is the number of checks in the gate checklist below — count them and use that
+number. Emit exactly one row per check, numbered consecutively from 1 to N.
+NEVER merge two checks into a single row, and never drop the last check.
 SUMMARY: [one sentence verdict + most critical gap if FAIL]"""
 
 # Gate-specific checklists (~250 tokens each) — only the relevant one is sent
@@ -483,10 +484,13 @@ def _score_checks(content: str) -> tuple[int, int, str, bool]:
     """
     checks_match = re.search(r"CHECKS:\n(.*?)(?=\nSUMMARY:|\nMASTER TICKET:|$)", content, re.DOTALL)
     if not checks_match:
-        # Fall back to LLM-stated SCORE if the checks table didn't parse
-        score_match = re.search(r"SCORE:\s*(\d+)/6", content, re.IGNORECASE)
-        n = int(score_match.group(1)) if score_match else 0
-        return n, 6, f"{n}/6", n == 6
+        # Fall back to LLM-stated SCORE if the checks table didn't parse.
+        # Denominator is read from the response, not assumed — DE INTAKE is /7.
+        score_match = re.search(r"SCORE:\s*(\d+)\s*/\s*(\d+)", content, re.IGNORECASE)
+        if not score_match:
+            return 0, 0, "0/0", False
+        n, total = int(score_match.group(1)), int(score_match.group(2))
+        return n, total, f"{n}/{total}", total > 0 and n == total
 
     checks_table = checks_match.group(1)
     if "(REQUIRED)" in checks_table or "(OPTIONAL)" in checks_table:
@@ -673,6 +677,23 @@ def _fix_closure_doc_check_for_bugs(content: str, task_name: str, gate: str) -> 
 # Small tables (≤ threshold) are formatted as readable text so the LLM can
 # extract BQ paths, KPI definitions, etc. that live inside them.
 _TABLE_EMBED_LARGE_ROWS = 10
+
+# How much of the ticket description each gate gets to see, in characters.
+# INTAKE scores the description's own sections, so starving it produces false
+# FAILs on long tickets — sections that exist below the cut are reported missing.
+# CLOSURE still needs the acceptance criteria that live in the description.
+# PRE-EXECUTION leans hardest on comments and evidence, so it needs the least.
+_DESCRIPTION_CAP = {
+    "INTAKE": 8000,
+    "CLOSURE": 6000,
+    "PRE-EXECUTION": 5000,
+}
+
+# Ceiling on the assembled user message. Groq allows 8000 tokens/min on
+# openai/gpt-oss-120b; the largest system prompt (INTAKE) is ~2450 tokens and
+# max_tokens is 1500, so 11000 chars (~3150 tokens) keeps a request near 7100
+# tokens — inside the limit with room to spare.
+_USER_MESSAGE_CAP = 11000
 
 def _process_table_embeds(text: str) -> str:
     """Transform [table-embed:...] blocks before they reach the LLM.
@@ -1098,7 +1119,13 @@ async def evaluate_gate(gate, task, tier_override=None):
     # • Large tables (>10 rows) → compact summary so they don't eat the char budget
     # • Small tables → human-readable text so BQ paths / KPI specs are visible to the LLM
     raw_description = task.get("description") or ""
-    description = _process_table_embeds(raw_description)[:3500]
+    # INTAKE grades the description itself, so truncating it makes the gate report
+    # sections as missing that are actually present further down. It gets the
+    # largest slice; the later gates lean on comments and evidence instead.
+    # Sized against Groq's 8k tokens/min: system prompt is ~2.5k tokens for INTAKE
+    # and max_tokens is 1500, leaving roughly 4k tokens (~14k chars) for the user
+    # message — _USER_MESSAGE_CAP stays well inside that.
+    description = _process_table_embeds(raw_description)[:_DESCRIPTION_CAP.get(gate, 3500)]
     assignees = ", ".join(a.get("username", "") for a in task.get("assignees", [])) or "None"
     list_name = (task.get("list") or {}).get("name", "")
     folder_name = (task.get("folder") or {}).get("name", "")
@@ -1295,10 +1322,8 @@ async def evaluate_gate(gate, task, tier_override=None):
         f"Custom Fields:\n{custom_fields_info}"
     )
 
-    # Hard cap — CLOSURE system prompt ~1300 tokens + output 1500 tokens + user must stay under ~3200 tokens
-    # 3200 tokens × 3.5 chars/token ≈ 11200 chars. Cap at 9000 for a safe margin.
-    if len(user_message) > 9000:
-        user_message = user_message[:9000] + "\n\n[TRUNCATED]"
+    if len(user_message) > _USER_MESSAGE_CAP:
+        user_message = user_message[:_USER_MESSAGE_CAP] + "\n\n[TRUNCATED]"
 
     if not GROQ_API_KEY:
         raise ValueError("GROQ_API_KEY environment variable is not set")

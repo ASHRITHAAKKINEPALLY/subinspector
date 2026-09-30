@@ -410,6 +410,61 @@ _r, _c, _f = asyncio.run(_tt_run(dict(_TT_TASK), frozenset(), _nc))
 check("Move to 'in progress' costs no fetch and no revert",
       not _f and not _r, f"fetches={len(_f)} reverts={len(_r)}")
 
+# ── 7-SECTION INTAKE SCORING & PROMPT BUDGET ─────────────────────────────────
+section("7-Section INTAKE Scoring & Prompt Budget")
+
+_SEVEN_ROW = """TIER: T2 — data model build
+RESULT: FAIL
+SCORE: 5/7
+CHECKS:
+| # | Check | Result | Detail |
+|---|-------|--------|--------|
+| 1 | Problem Statement | ✅ PASS | Clear. |
+| 2 | Objective | ✅ PASS | Specific. |
+| 3 | Impact | ✅ PASS | Explains value. |
+| 4 | Acceptance Criteria | ✅ PASS | Nine measurable outcomes. |
+| 5 | Notes / Risks | ✅ PASS | Token expiry, history depth. |
+| 6 | Solution Approach | ❌ FAIL | No steps. |
+| 7 | RCA (Root Cause Analysis) | ❌ FAIL | Root cause not stated. |
+SUMMARY: FAIL — solution approach and RCA missing.
+"""
+
+_n, _total, _disp, _passed = agent._score_checks(_SEVEN_ROW)
+check("7-row table scores out of 7, not 6", _total == 7, f"got {_disp}")
+check("7-row table counts passes correctly", _n == 5, f"got {_n}")
+check("7-row table with failures is not a pass", _passed is False)
+
+_ALL_SEVEN = _SEVEN_ROW.replace("❌ FAIL", "✅ PASS")
+_n7, _t7, _d7, _p7 = agent._score_checks(_ALL_SEVEN)
+check("All 7 passing scores 7/7 and passes", _d7 == "7/7" and _p7 is True, f"got {_d7}/{_p7}")
+
+# Fallback path: no CHECKS table, denominator must come from the response.
+_nf, _tf, _df, _pf = agent._score_checks("RESULT: FAIL\nSCORE: 6/7\nSUMMARY: x")
+check("SCORE fallback reads the stated denominator", _df == "6/7", f"got {_df}")
+
+# The shared response template must not pin the table to six rows.
+_base = [v for v in vars(agent).values()
+         if isinstance(v, str) and "RESPONSE FORMAT (strict)" in v][0]
+check("Response format does not hardcode SCORE: X/6", "SCORE: X/6" not in _base)
+check("Response format does not hardcode a 6th row",
+      "| 6 | [name] |" not in _base)
+
+# Description budget — the bug that made present sections read as missing.
+check("INTAKE description cap is larger than the old 3500",
+      agent._DESCRIPTION_CAP["INTAKE"] > 3500,
+      f"cap = {agent._DESCRIPTION_CAP['INTAKE']}")
+check("An INTAKE description survives the user-message cap",
+      agent._DESCRIPTION_CAP["INTAKE"] + 2000 <= agent._USER_MESSAGE_CAP,
+      f"desc {agent._DESCRIPTION_CAP['INTAKE']} + 2000 header allowance vs cap {agent._USER_MESSAGE_CAP}")
+
+# Every gate must stay inside Groq's 8000 tokens/min on openai/gpt-oss-120b.
+_GROQ_TPM, _MAX_OUT, _CPT = 8000, 1500, 3.5
+for _gate in ("INTAKE", "PRE-EXECUTION", "CLOSURE"):
+    _sys = (len(_base) + len(agent._GATE_CHECKS[_gate])) / _CPT
+    _worst = _sys + (agent._USER_MESSAGE_CAP / _CPT) + _MAX_OUT
+    check(f"{_gate} worst-case request fits in 8k tokens/min",
+          _worst < _GROQ_TPM, f"~{_worst:.0f} tokens")
+
 # ── SUMMARY ──────────────────────────────────────────────────────────────────
 total  = len(results)
 passed_count = sum(results)
